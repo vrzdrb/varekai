@@ -22,14 +22,24 @@ readonly XRAY_BIN="/usr/local/bin/xray"
 readonly API_SERVER="127.0.0.1:32768"
 readonly STATS_DIR="/usr/local/etc/xray"
 
-# Параметры inbound VLESS (заполняются при установке)
-INBOUND_TYPE="reality"       # reality | tls
+# Параметры inbound VLESS (заполняются при установке / создании inbound)
+INBOUND_KIND="smux-reality"  # smux-reality | smux-tls | vision-reality | xhttp-reality
 INBOUND_LISTEN="0.0.0.0"
 INBOUND_PORT="443"
 FALLBACK_TARGET="127.0.0.1:7443"   # для REALITY (realitySettings.target)
 FALLBACK_PORT="7443"               # для TLS (fallbacks[].dest)
+REALITY_SNI=""                     # serverNames для REALITY
+XHTTP_PATH=""                      # path для XHTTP
 TLS_SERVER_NAME=""
 TLS_CERT_DIR=""
+
+# XMUX для клиентских vless-ссылок XHTTP (поле extra, см. XTLS/Xray-core#4113):
+# maxConnections - жёсткий потолок одновременных соединений (защита от всплесков),
+# hMaxRequestTimes / hMaxReusableSecs - ротация соединений по числу запросов и по времени
+readonly XHTTP_EXTRA_JSON='{"xmux":{"maxConnections":"1-3","hMaxRequestTimes":"600-900","hMaxReusableSecs":"600-1200"}}'
+
+# maxConcurrency для download-части (downloadSettings) в Mihomo xhttp-opts
+readonly XHTTP_DL_MAX_CONCURRENCY="8-16"
 
 # --- Цвета ---
 readonly RED='\033[31m'
@@ -343,16 +353,26 @@ install_xray() {
     echo -e "${CYAN}Выберите тип inbound'а:${NC}"
     echo -e "${CYAN}1. VLESS-SMUX-REALITY${NC}"
     echo -e "${CYAN}2. VLESS-SMUX-TLS${NC}"
+    echo -e "${CYAN}3. VLESS-VISION-REALITY${NC}"
+    echo -e "${CYAN}4. VLESS-XHTTP-REALITY${NC}"
     while true; do
-        read -p "Выбор [1-2] [1]: " inbound_type_choice
+        read -p "Выбор [1-4] [1]: " inbound_type_choice
         inbound_type_choice=${inbound_type_choice:-1}
         case "$inbound_type_choice" in
             1)
-                INBOUND_TYPE="reality"
+                INBOUND_KIND="smux-reality"
                 break
                 ;;
             2)
-                INBOUND_TYPE="tls"
+                INBOUND_KIND="smux-tls"
+                break
+                ;;
+            3)
+                INBOUND_KIND="vision-reality"
+                break
+                ;;
+            4)
+                INBOUND_KIND="xhttp-reality"
                 break
                 ;;
             *)
@@ -361,87 +381,30 @@ install_xray() {
         esac
     done
 
-    if [[ "$INBOUND_TYPE" == "reality" ]]; then
-        echo -e "${YELLOW}Введите домен для serverNames (например, example.com):${NC}"
-        read -p "Домен: " domain
-        DOMAIN="$domain"
+    REALITY_SNI=""
+    XHTTP_PATH=""
+    prompt_inbound_params
+
+    if [[ "$INBOUND_KIND" == *reality ]]; then
+        DOMAIN="$REALITY_SNI"
         save_env_config
     fi
 
-    while true; do
-        read -p "Какой адрес:порт должен слушать xray? [0.0.0.0:443]: " listen_input
-        listen_input=${listen_input:-"0.0.0.0:443"}
-        if [[ "$listen_input" =~ ^[^:]+:[0-9]+$ ]]; then
-            INBOUND_LISTEN="${listen_input%:*}"
-            INBOUND_PORT="${listen_input##*:}"
-            break
-        else
-            echo -e "${RED}Неверный формат. Нужно IP:порт (например, 0.0.0.0:443)${NC}"
-        fi
-    done
+    local inbound_json
+    inbound_json=$(build_inbound_json)
+    local inbound_tag
+    inbound_tag=$(echo "$inbound_json" | jq -r '.tag')
 
-    if [[ "$INBOUND_TYPE" == "reality" ]]; then
-        while true; do
-            read -p "На какой адрес:порт будет fallback? [127.0.0.1:7443]: " fallback_input
-            fallback_input=${fallback_input:-"127.0.0.1:7443"}
-            if [[ "$fallback_input" =~ ^[^:]+:[0-9]+$ ]]; then
-                FALLBACK_TARGET="$fallback_input"
-                break
-            else
-                echo -e "${RED}Неверный формат. Нужно IP:порт (например, 127.0.0.1:7443)${NC}"
-            fi
-        done
-
-        echo -e "${CYAN}Xray будет слушать: ${GREEN}${INBOUND_LISTEN}:${INBOUND_PORT}${NC}"
-        echo -e "${CYAN}Fallback target:   ${GREEN}${FALLBACK_TARGET}${NC}"
-    else
-        while true; do
-            read -p "На какой порт будет fallback? [7443]: " fallback_port_input
-            fallback_port_input=${fallback_port_input:-7443}
-            if [[ "$fallback_port_input" =~ ^[0-9]+$ ]] && (( fallback_port_input >= 1 && fallback_port_input <= 65535 )); then
-                FALLBACK_PORT="$fallback_port_input"
-                break
-            else
-                echo -e "${RED}Неверный порт (нужно число 1-65535)${NC}"
-            fi
-        done
-
-        while [[ -z "${TLS_SERVER_NAME:-}" ]]; do
-            read -p "Домен для TLS serverName: " tls_server_name
-            if [[ -n "$tls_server_name" ]]; then
-                TLS_SERVER_NAME="$tls_server_name"
-            else
-                echo -e "${RED}Домен не может быть пустым${NC}"
-            fi
-        done
-
-        tls_cert_default="/etc/letsencrypt/live/${TLS_SERVER_NAME}"
-        read -p "Путь к директории сертификатов [${tls_cert_default}]: " tls_cert_dir
-        TLS_CERT_DIR="${tls_cert_dir:-$tls_cert_default}"
-        TLS_CERT_DIR="${TLS_CERT_DIR%/}"
-
-
-        echo -e "${CYAN}Xray будет слушать: ${GREEN}${INBOUND_LISTEN}:${INBOUND_PORT}${NC}"
-        echo -e "${CYAN}Fallback dest:     ${GREEN}${FALLBACK_PORT}${NC}"
-        echo -e "${CYAN}TLS serverName:    ${GREEN}${TLS_SERVER_NAME}${NC}"
-        echo -e "${CYAN}Сертификаты:       ${GREEN}${TLS_CERT_DIR}/fullchain.pem${NC}"
-        echo -e "${CYAN}                   ${GREEN}${TLS_CERT_DIR}/privkey.pem${NC}"
-
-        if [[ ! -f "${TLS_CERT_DIR}/fullchain.pem" || ! -f "${TLS_CERT_DIR}/privkey.pem" ]]; then
-            echo -e "${YELLOW}Внимание: файлы сертификатов не найдены. Убедитесь, что они существуют до перезапуска Xray.${NC}"
-        fi
-    fi
-
-    generate_config
+    generate_config "$inbound_json"
 
     # Показываем public-key REALITY с паузой, чтобы пользователь успел его записать
-    if [[ "$INBOUND_TYPE" == "reality" ]]; then
+    if [[ "$INBOUND_KIND" == *reality ]]; then
         local install_public_key
-        install_public_key=$(get_reality_public_key)
+        install_public_key=$(get_reality_public_key "$inbound_tag")
         if [[ -n "$install_public_key" ]]; then
             echo
             echo -e "${GREEN}═══════════════════════════════════${NC}"
-            echo -e "${GREEN}REALITY Public key: ${install_public_key}${NC}"
+            echo -e "${GREEN}REALITY Public key (${inbound_tag}): ${install_public_key}${NC}"
             echo -e "${GREEN}═══════════════════════════════════${NC}"
             read -r -p "Запишите public-key и нажмите Enter для продолжения..."
             echo
@@ -1025,118 +988,225 @@ setup_logs() {
 }
 
 # --- Генерация конфига Xray ---
-# --- Сборка VLESS-inbound'а по выбранному типу (reality | tls) ---
-build_vless_inbound() {
-    local vision_uuid=$(generate_uuid)
+# --- Запрос параметров нового inbound'а ---
+# Заполняет глобальные: INBOUND_LISTEN, INBOUND_PORT,
+#   REALITY_SNI и FALLBACK_TARGET (REALITY-типы), XHTTP_PATH (xhttp),
+#   TLS_SERVER_NAME, TLS_CERT_DIR, FALLBACK_PORT (tls)
+prompt_inbound_params() {
+    while true; do
+        read -p "Какой адрес:порт должен слушать xray? [0.0.0.0:443]: " listen_input
+        listen_input=${listen_input:-"0.0.0.0:443"}
+        if [[ "$listen_input" =~ ^[^:]+:[0-9]+$ ]]; then
+            INBOUND_LISTEN="${listen_input%:*}"
+            INBOUND_PORT="${listen_input##*:}"
+            break
+        else
+            echo -e "${RED}Неверный формат. Нужно IP:порт (например, 0.0.0.0:443)${NC}"
+        fi
+    done
 
-    if [[ "$INBOUND_TYPE" == "tls" ]]; then
-        cat << INBOUND_EOF
-    {
-      "tag": "VLESS-SMUX-TLS",
-      "listen": "${INBOUND_LISTEN}",
-      "port": ${INBOUND_PORT},
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "email": "vless@xtls.reality",
-            "id": "$vision_uuid",
-            "flow": "",
-            "level": 0
-          }
-        ],
-        "decryption": "none",
-        "fallbacks": [
-          {
-            "dest": ${FALLBACK_PORT}
-          }
-        ]
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "tls",
-        "tlsSettings": {
-          "serverName": "${TLS_SERVER_NAME}",
-          "alpn": ["http/1.1"],
-          "minVersion": "1.2",
-          "maxVersion": "1.3",
-          "certificates": [
-            {
-              "certificateFile": "${TLS_CERT_DIR}/fullchain.pem",
-              "keyFile": "${TLS_CERT_DIR}/privkey.pem"
+    if [[ "$INBOUND_KIND" == *reality ]]; then
+        while [[ -z "${REALITY_SNI:-}" ]]; do
+            read -p "SNI для serverNames (например, example.com): " sni_input
+            sni_input=$(echo "$sni_input" | tr -d '[:space:]')
+            if [[ -n "$sni_input" ]]; then
+                REALITY_SNI="$sni_input"
+            else
+                echo -e "${RED}SNI не может быть пустым${NC}"
+            fi
+        done
+
+        while true; do
+            read -p "Target (dest) для REALITY [127.0.0.1:7443]: " target_input
+            target_input=${target_input:-"127.0.0.1:7443"}
+            if [[ "$target_input" =~ ^[^:]+:[0-9]+$ ]]; then
+                FALLBACK_TARGET="$target_input"
+                break
+            else
+                echo -e "${RED}Неверный формат. Нужно адрес:порт (например, 127.0.0.1:7443)${NC}"
+            fi
+        done
+
+        echo -e "${CYAN}Xray будет слушать:  ${GREEN}${INBOUND_LISTEN}:${INBOUND_PORT}${NC}"
+        echo -e "${CYAN}REALITY serverNames: ${GREEN}${REALITY_SNI}${NC}"
+        echo -e "${CYAN}REALITY target:      ${GREEN}${FALLBACK_TARGET}${NC}"
+    fi
+
+    if [[ "$INBOUND_KIND" == "xhttp-reality" ]]; then
+        local default_path
+        default_path=$(generate_path)
+        read -p "Path для XHTTP [${default_path}]: " path_input
+        path_input=${path_input:-$default_path}
+        [[ "$path_input" != /* ]] && path_input="/${path_input}"
+        XHTTP_PATH="$path_input"
+        echo -e "${CYAN}XHTTP path:          ${GREEN}${XHTTP_PATH}${NC}"
+    fi
+
+    if [[ "$INBOUND_KIND" == "smux-tls" ]]; then
+        while true; do
+            read -p "На какой порт будет fallback? [7443]: " fallback_port_input
+            fallback_port_input=${fallback_port_input:-7443}
+            if [[ "$fallback_port_input" =~ ^[0-9]+$ ]] && (( fallback_port_input >= 1 && fallback_port_input <= 65535 )); then
+                FALLBACK_PORT="$fallback_port_input"
+                break
+            else
+                echo -e "${RED}Неверный порт (нужно число 1-65535)${NC}"
+            fi
+        done
+
+        while [[ -z "${TLS_SERVER_NAME:-}" ]]; do
+            read -p "Домен для TLS serverName: " tls_server_name
+            if [[ -n "$tls_server_name" ]]; then
+                TLS_SERVER_NAME="$tls_server_name"
+            else
+                echo -e "${RED}Домен не может быть пустым${NC}"
+            fi
+        done
+
+        local tls_cert_default="/etc/letsencrypt/live/${TLS_SERVER_NAME}"
+        read -p "Путь к директории сертификатов [${tls_cert_default}]: " tls_cert_dir
+        TLS_CERT_DIR="${tls_cert_dir:-$tls_cert_default}"
+        TLS_CERT_DIR="${TLS_CERT_DIR%/}"
+
+        echo -e "${CYAN}Xray будет слушать: ${GREEN}${INBOUND_LISTEN}:${INBOUND_PORT}${NC}"
+        echo -e "${CYAN}Fallback dest:     ${GREEN}${FALLBACK_PORT}${NC}"
+        echo -e "${CYAN}TLS serverName:    ${GREEN}${TLS_SERVER_NAME}${NC}"
+        echo -e "${CYAN}Сертификаты:       ${GREEN}${TLS_CERT_DIR}/fullchain.pem${NC}"
+        echo -e "${CYAN}                   ${GREEN}${TLS_CERT_DIR}/privkey.pem${NC}"
+
+        if [[ ! -f "${TLS_CERT_DIR}/fullchain.pem" || ! -f "${TLS_CERT_DIR}/privkey.pem" ]]; then
+            echo -e "${YELLOW}Внимание: файлы сертификатов не найдены. Убедитесь, что они существуют до перезапуска Xray.${NC}"
+        fi
+    fi
+}
+
+# --- Сборка VLESS-inbound'а по выбранному типу (INBOUND_KIND) ---
+# Использует глобальные, заполненные prompt_inbound_params
+build_inbound_json() {
+    local tag=""
+    case "$INBOUND_KIND" in
+        smux-reality)   tag="VLESS-SMUX-REALITY" ;;
+        smux-tls)       tag="VLESS-SMUX-TLS" ;;
+        vision-reality) tag="VLESS-VISION-REALITY" ;;
+        xhttp-reality)  tag="VLESS-XHTTP-REALITY" ;;
+        *)
+            echo -e "${RED}Неизвестный тип inbound: ${INBOUND_KIND}${NC}" >&2
+            return 1
+            ;;
+    esac
+
+    # flow первого клиента: только VISION
+    local client_flow=""
+    [[ "$INBOUND_KIND" == "vision-reality" ]] && client_flow="xtls-rprx-vision"
+
+    local client_uuid
+    client_uuid=$(generate_uuid)
+
+    if [[ "$INBOUND_KIND" == "smux-tls" ]]; then
+        jq -n \
+            --arg tag "$tag" \
+            --arg listen "$INBOUND_LISTEN" \
+            --argjson port "$INBOUND_PORT" \
+            --arg uuid "$client_uuid" \
+            --arg sni "$TLS_SERVER_NAME" \
+            --arg certdir "$TLS_CERT_DIR" \
+            --argjson fallback_port "$FALLBACK_PORT" \
+        '{
+          "tag": $tag,
+          "listen": $listen,
+          "port": $port,
+          "protocol": "vless",
+          "settings": {
+            "clients": [
+              { "email": "vless@xtls.reality", "id": $uuid, "flow": "", "level": 0 }
+            ],
+            "decryption": "none",
+            "fallbacks": [
+              { "dest": $fallback_port }
+            ]
+          },
+          "streamSettings": {
+            "network": "tcp",
+            "security": "tls",
+            "tlsSettings": {
+              "serverName": $sni,
+              "alpn": ["http/1.1"],
+              "minVersion": "1.2",
+              "maxVersion": "1.3",
+              "certificates": [
+                {
+                  "certificateFile": "\($certdir)/fullchain.pem",
+                  "keyFile": "\($certdir)/privkey.pem"
+                }
+              ]
             }
-          ]
-        }
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": [
-          "http",
-          "tls",
-          "quic"
-        ]
-      }
-    }
-INBOUND_EOF
-    else
-        local x25519_keys=$(generate_x25519)
-        local private_key=$(echo "$x25519_keys" | awk '{print $1}')
+          },
+          "sniffing": {
+            "enabled": true,
+            "destOverride": ["http", "tls", "quic"]
+          }
+        }'
+        return
+    fi
 
-        local short_ids=$(generate_short_ids)
-        local short_id_1=$(echo "$short_ids" | awk '{print $1}')
-        local short_id_2=$(echo "$short_ids" | awk '{print $2}')
-        local short_id_3=$(echo "$short_ids" | awk '{print $3}')
+    # REALITY-типы (smux-reality, vision-reality, xhttp-reality)
+    local x25519_keys private_key
+    x25519_keys=$(generate_x25519)
+    private_key=$(echo "$x25519_keys" | awk '{print $1}')
 
-        cat << INBOUND_EOF
-    {
-      "tag": "VLESS-SMUX-REALITY",
-      "listen": "${INBOUND_LISTEN}",
-      "port": ${INBOUND_PORT},
+    local short_id_1 short_id_2 short_id_3
+    read -r short_id_1 short_id_2 short_id_3 <<< "$(generate_short_ids)"
+
+    local network="tcp"
+    [[ "$INBOUND_KIND" == "xhttp-reality" ]] && network="xhttp"
+
+    jq -n \
+        --arg tag "$tag" \
+        --arg listen "$INBOUND_LISTEN" \
+        --argjson port "$INBOUND_PORT" \
+        --arg uuid "$client_uuid" \
+        --arg flow "$client_flow" \
+        --arg network "$network" \
+        --arg target "$FALLBACK_TARGET" \
+        --arg sni "$REALITY_SNI" \
+        --arg pk "$private_key" \
+        --arg sid1 "$short_id_1" \
+        --arg sid2 "$short_id_2" \
+        --arg sid3 "$short_id_3" \
+        --arg path "$XHTTP_PATH" \
+    '{
+      "tag": $tag,
+      "listen": $listen,
+      "port": $port,
       "protocol": "vless",
       "settings": {
         "clients": [
-          {
-            "email": "vless@xtls.reality",
-            "id": "$vision_uuid",
-            "flow": "",
-            "level": 0
-          }
+          { "email": "vless@xtls.reality", "id": $uuid, "flow": $flow, "level": 0 }
         ],
         "decryption": "none"
       },
-      "streamSettings": {
-        "network": "tcp",
+      "streamSettings": ({
+        "network": $network,
         "security": "reality",
         "realitySettings": {
           "show": false,
-          "target": "${FALLBACK_TARGET}",
+          "target": $target,
           "xver": 0,
-          "serverNames": [
-            "$DOMAIN"
-          ],
-          "privateKey": "$private_key",
-          "shortIds": [
-            "$short_id_1",
-            "$short_id_2",
-            "$short_id_3"
-          ]
+          "serverNames": [ $sni ],
+          "privateKey": $pk,
+          "shortIds": [ $sid1, $sid2, $sid3 ]
         }
-      },
+      } + (if $network == "xhttp" then { "xhttpSettings": { "path": $path } } else {} end)),
       "sniffing": {
         "enabled": true,
-        "destOverride": [
-          "http",
-          "tls",
-          "quic"
-        ]
+        "destOverride": ["http", "tls", "quic"]
       }
-    }
-INBOUND_EOF
-    fi
+    }'
 }
 
 generate_config() {
     echo -e "${CYAN}Генерация конфигурации Xray...${NC}"
+    local inbound_json="$1"
 
     cat > "$CONFIG_PATH" << EOF
 {
@@ -1272,7 +1342,7 @@ generate_config() {
       },
       "sniffing": null
     },
-$(build_vless_inbound)
+$(echo "$inbound_json" | sed 's/^/    /')
   ],
   "outbounds": [
     {
@@ -1302,6 +1372,110 @@ EOF
 
     chmod 644 "$CONFIG_PATH"
     log_message "Конфигурация сгенерирована"
+}
+
+# --- Пункт 22. Создание inbound (идемпотентно) ---
+create_inbound() {
+    echo -e "${CYAN}=== Создание inbound ===${NC}"
+
+    if [[ ! -f "$CONFIG_PATH" ]]; then
+        echo -e "${RED}Конфиг не найден. Сначала установите Xray.${NC}"
+        return 1
+    fi
+
+    echo -e "${CYAN}Выберите тип inbound'а:${NC}"
+    echo -e "${CYAN}1. VLESS-SMUX-REALITY${NC}"
+    echo -e "${CYAN}2. VLESS-SMUX-TLS${NC}"
+    echo -e "${CYAN}3. VLESS-VISION-REALITY${NC}"
+    echo -e "${CYAN}4. VLESS-XHTTP-REALITY${NC}"
+    while true; do
+        read -p "Выбор [1-4]: " kind_choice
+        case "$kind_choice" in
+            1) INBOUND_KIND="smux-reality"; break ;;
+            2) INBOUND_KIND="smux-tls"; break ;;
+            3) INBOUND_KIND="vision-reality"; break ;;
+            4) INBOUND_KIND="xhttp-reality"; break ;;
+            *) echo -e "${RED}Неверный выбор, повторите${NC}" ;;
+        esac
+    done
+
+    local tag=""
+    case "$INBOUND_KIND" in
+        smux-reality)   tag="VLESS-SMUX-REALITY" ;;
+        smux-tls)       tag="VLESS-SMUX-TLS" ;;
+        vision-reality) tag="VLESS-VISION-REALITY" ;;
+        xhttp-reality)  tag="VLESS-XHTTP-REALITY" ;;
+    esac
+
+    # Идемпотентность: тег должен быть уникален
+    if jq -e --arg tag "$tag" '[.inbounds[] | select(.tag == $tag)] | length > 0' "$CONFIG_PATH" > /dev/null 2>&1; then
+        echo -e "${RED}Inbound с тегом ${tag} уже существует.${NC}"
+        echo -e "${YELLOW}Создание отменено. Удалите существующий inbound вручную (пункт 5 — открыть config.json).${NC}"
+        return 1
+    fi
+
+    REALITY_SNI=""
+    XHTTP_PATH=""
+    prompt_inbound_params
+
+    # Идемпотентность: порт не должен быть занят другим inbound'ом
+    # (конфликт при совпадающем listen или когда один из listen — wildcard)
+    if jq -e --arg listen "$INBOUND_LISTEN" --argjson port "$INBOUND_PORT" '
+        [.inbounds[]
+         | (.listen // "0.0.0.0") as $l
+         | select(.port == $port)
+         | select($l == $listen or $l == "0.0.0.0" or $l == "::" or $listen == "0.0.0.0" or $listen == "::")]
+        | length > 0' "$CONFIG_PATH" > /dev/null 2>&1; then
+        echo -e "${RED}Порт ${INBOUND_PORT} уже используется другим inbound'ом (с учётом listen).${NC}"
+        echo -e "${YELLOW}Создание отменено.${NC}"
+        return 1
+    fi
+
+    local inbound_json
+    inbound_json=$(build_inbound_json) || return 1
+
+    local timestamp=$(date '+%Y-%m-%d_%H-%M-%S')
+    local backup_file="${BACKUP_DIR}/${timestamp}-config-before-inbound.json.bak"
+    cp "$CONFIG_PATH" "$backup_file"
+    echo -e "${GREEN}✓ Бэкап создан: $backup_file${NC}"
+
+    local tmp_config=$(mktemp --suffix=.json)
+    if ! jq --argjson inbound "$inbound_json" '.inbounds += [$inbound]' "$CONFIG_PATH" > "$tmp_config" 2>/dev/null; then
+        echo -e "${RED}Ошибка обновления конфига${NC}"
+        rm -f "$tmp_config"
+        return 1
+    fi
+
+    local test_output
+    if ! test_output=$($XRAY_BIN run -test -config "$tmp_config" 2>&1); then
+        echo -e "${RED}Новый конфиг не прошёл проверку xray! Изменения отменены.${NC}"
+        echo -e "${YELLOW}Причина:${NC}"
+        echo "$test_output" | tail -n 15
+        rm -f "$tmp_config"
+        return 1
+    fi
+
+    mv "$tmp_config" "$CONFIG_PATH"
+    chmod 644 "$CONFIG_PATH"
+
+    if systemctl restart xray; then
+        echo -e "${GREEN}✓ Inbound ${tag} создан (${INBOUND_LISTEN}:${INBOUND_PORT}), Xray перезапущен${NC}"
+        log_message "Создан inbound ${tag} (${INBOUND_LISTEN}:${INBOUND_PORT})"
+    else
+        echo -e "${RED}Ошибка перезапуска Xray${NC}"
+        echo -e "${YELLOW}Проверьте конфиг: journalctl -u xray -n 20${NC}"
+    fi
+
+    if [[ "$INBOUND_KIND" == *reality ]]; then
+        local public_key
+        public_key=$(get_reality_public_key "$tag")
+        if [[ -n "$public_key" ]]; then
+            echo
+            echo -e "${GREEN}═══════════════════════════════════${NC}"
+            echo -e "${GREEN}REALITY Public key (${tag}): ${public_key}${NC}"
+            echo -e "${GREEN}═══════════════════════════════════${NC}"
+        fi
+    fi
 }
 
 # --- Создание systemd service ---
@@ -2069,11 +2243,11 @@ batch_add_users() {
         fi
     fi
 
-    # Логика flow
+    # flow только для VISION-inbound'ов (по тегу, регистр не важен)
     local tag_lower=$(echo "$selected_tag" | tr '[:upper:]' '[:lower:]')
-    local flow_value="xtls-rprx-vision"
-    if [[ "$tag_lower" == *"smux"* ]]; then
-        flow_value=""
+    local flow_value=""
+    if [[ "$tag_lower" == *"vision"* ]]; then
+        flow_value="xtls-rprx-vision"
     fi
 
     local tmp_config=$(mktemp)
@@ -2848,24 +3022,134 @@ get_server_ip() {
     echo "$ip"
 }
 
-# --- Запрос servername (SNI) у пользователя ---
-# Заполняет глобальную SERVER_NAME; возвращает 1 при пустом вводе
-prompt_servername() {
-    SERVER_NAME=""
-    read -p "Введите servername (SNI): " servername_input
-    servername_input=$(echo "$servername_input" | tr -d '[:space:]')
-    if [[ -z "$servername_input" ]]; then
-        echo -e "${RED}Servername не указан${NC}"
+# --- URL-кодирование (для параметров share-ссылок) ---
+urlencode() {
+    local s="$1" out="" c hex i
+    for (( i=0; i<${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_-]) out+="$c" ;;
+            *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+        esac
+    done
+    echo "$out"
+}
+
+# --- Извлечение SNI из inbound'а ---
+# REALITY → realitySettings.serverNames[0], TLS → tlsSettings.serverName
+get_inbound_sni() {
+    local inbound="$1"
+    local sni
+    sni=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.serverNames[0] // empty')
+    if [[ -z "$sni" ]]; then
+        sni=$(echo "$inbound" | jq -r '.streamSettings.tlsSettings.serverName // empty')
+    fi
+    echo "$sni"
+}
+
+# --- Выбор VLESS-inbound'ов ---
+# Режим: "single" (один номер) или "multi" (номера через пробел).
+# Заполняет глобальный массив SELECTED_INBOUNDS (JSON-объекты inbound'ов).
+# Возвращает 1 при отмене или отсутствии inbound'ов.
+SELECTED_INBOUNDS=()
+select_vless_inbounds() {
+    local mode="${1:-single}"
+    SELECTED_INBOUNDS=()
+
+    local inbounds=()
+    local tags=()
+    local has_untagged=false
+
+    local inb tag
+    while IFS= read -r inb; do
+        tag=$(echo "$inb" | jq -r '.tag // empty')
+        if [[ -z "$tag" ]]; then
+            has_untagged=true
+            continue
+        fi
+        inbounds+=("$inb")
+        tags+=("$tag")
+    done < <(jq -c '.inbounds[] | select(.protocol == "vless")' "$CONFIG_PATH" 2>/dev/null)
+
+    if [[ "$has_untagged" == "true" ]]; then
+        echo -e "${YELLOW}⚠ Найден VLESS-inbound без tag, он пропущен${NC}"
+    fi
+
+    if [[ ${#tags[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}VLESS-inbounds не найдены${NC}"
         return 1
     fi
-    SERVER_NAME="$servername_input"
+
+    echo -e "${CYAN}Доступные VLESS-inbounds:${NC}"
+    local i desc
+    for i in "${!tags[@]}"; do
+        desc=$(echo "${inbounds[$i]}" | jq -r '"\(.listen // "0.0.0.0"):\(.port) [\(.streamSettings.network // "tcp")/\(.streamSettings.security // "none")]"')
+        echo -e "${CYAN}$((i+1)). ${tags[$i]} ${NC}${desc}"
+    done
+    echo -e "${CYAN}0. Отмена${NC}"
+
+    if [[ "$mode" == "single" ]]; then
+        local choice
+        while true; do
+            read -p "Выберите inbound [1-${#tags[@]}] или 0 для отмены: " choice
+            if [[ "$choice" == "0" ]]; then
+                echo -e "${YELLOW}Операция отменена${NC}"
+                return 1
+            elif [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "${#tags[@]}" ]]; then
+                SELECTED_INBOUNDS=("${inbounds[$((choice-1))]}")
+                return 0
+            else
+                echo -e "${RED}Неверный ввод, повторите попытку${NC}"
+            fi
+        done
+    else
+        local choices_input c idx
+        while true; do
+            read -p "Выберите inbound'ы [1-${#tags[@]}] через пробел или 0 для отмены: " -r choices_input
+            if [[ "$choices_input" == "0" ]]; then
+                echo -e "${YELLOW}Операция отменена${NC}"
+                return 1
+            fi
+
+            local valid=true
+            local chosen_indices=()
+            for c in $choices_input; do
+                if [[ "$c" =~ ^[0-9]+$ && "$c" -ge 1 && "$c" -le "${#tags[@]}" ]]; then
+                    chosen_indices+=("$c")
+                else
+                    valid=false
+                    break
+                fi
+            done
+
+            if [[ "$valid" == "true" && ${#chosen_indices[@]} -gt 0 ]]; then
+                local unique_indices=($(echo "${chosen_indices[@]}" | tr ' ' '\n' | awk '!seen[$0]++'))
+                for idx in "${unique_indices[@]}"; do
+                    SELECTED_INBOUNDS+=("${inbounds[$((idx-1))]}")
+                done
+                return 0
+            fi
+            echo -e "${RED}Неверный ввод, повторите попытку${NC}"
+        done
+    fi
 }
 
 # --- Получение REALITY public key из private key конфига ---
 # Public key в конфиге не хранится, только privateKey; выводится через xray x25519 -i
+# Аргумент: tag inbound'а; без аргумента — первый REALITY-inbound
 get_reality_public_key() {
+    local tag="${1:-}"
     local private_key
-    private_key=$(jq -r '[.inbounds[]? | select(.protocol == "vless") | .streamSettings.realitySettings.privateKey // empty] | .[0] // empty' "$CONFIG_PATH" 2>/dev/null)
+
+    if [[ -n "$tag" ]]; then
+        private_key=$(jq -r --arg tag "$tag" '
+            [.inbounds[]? | select(.tag == $tag) | .streamSettings.realitySettings.privateKey // empty] | .[0] // empty
+        ' "$CONFIG_PATH" 2>/dev/null)
+    else
+        private_key=$(jq -r '
+            [.inbounds[]? | select(.streamSettings.realitySettings.privateKey != null) | .streamSettings.realitySettings.privateKey] | .[0] // empty
+        ' "$CONFIG_PATH" 2>/dev/null)
+    fi
 
     if [[ -z "$private_key" || ! -x "$XRAY_BIN" ]]; then
         return 1
@@ -2874,7 +3158,7 @@ get_reality_public_key() {
     "$XRAY_BIN" x25519 -i "$private_key" 2>/dev/null | sed -n '2s/.*:\s*//p'
 }
 
-# --- Просмотр public-key REALITY ---
+# --- Просмотр public-key REALITY (мультивыбор inbound'ов) ---
 show_reality_public_key() {
     echo -e "${CYAN}=== Public-key REALITY ===${NC}"
 
@@ -2883,13 +3167,63 @@ show_reality_public_key() {
         return 1
     fi
 
-    local public_key
-    if ! public_key=$(get_reality_public_key); then
+    local tags=()
+    local tag
+    while IFS= read -r tag; do
+        [[ -n "$tag" ]] && tags+=("$tag")
+    done < <(jq -r '.inbounds[] | select(.streamSettings.realitySettings.privateKey != null) | .tag // empty' "$CONFIG_PATH" 2>/dev/null)
+
+    if [[ ${#tags[@]} -eq 0 ]]; then
         echo -e "${RED}REALITY inbound не найден в конфиге${NC}"
         return 1
     fi
 
-    echo -e "${GREEN}${public_key}${NC}"
+    echo -e "${CYAN}Доступные REALITY-inbounds:${NC}"
+    local i
+    for i in "${!tags[@]}"; do
+        echo -e "${CYAN}$((i+1)). ${tags[$i]}${NC}"
+    done
+    echo -e "${CYAN}0. Отмена${NC}"
+
+    local selected_tags=()
+    local choices_input c idx
+    while true; do
+        read -p "Выберите inbound'ы [1-${#tags[@]}] через пробел или 0 для отмены: " -r choices_input
+        if [[ "$choices_input" == "0" ]]; then
+            echo -e "${YELLOW}Операция отменена${NC}"
+            return 0
+        fi
+
+        local valid=true
+        local chosen_indices=()
+        for c in $choices_input; do
+            if [[ "$c" =~ ^[0-9]+$ && "$c" -ge 1 && "$c" -le "${#tags[@]}" ]]; then
+                chosen_indices+=("$c")
+            else
+                valid=false
+                break
+            fi
+        done
+
+        if [[ "$valid" == "true" && ${#chosen_indices[@]} -gt 0 ]]; then
+            local unique_indices=($(echo "${chosen_indices[@]}" | tr ' ' '\n' | awk '!seen[$0]++'))
+            for idx in "${unique_indices[@]}"; do
+                selected_tags+=("${tags[$((idx-1))]}")
+            done
+            break
+        fi
+        echo -e "${RED}Неверный ввод, повторите попытку${NC}"
+    done
+
+    for tag in "${selected_tags[@]}"; do
+        local public_key
+        public_key=$(get_reality_public_key "$tag")
+        if [[ -n "$public_key" ]]; then
+            echo -e "${CYAN}${tag}:${NC} ${GREEN}${public_key}${NC}"
+        else
+            echo -e "${RED}${tag}: не удалось получить public-key${NC}"
+        fi
+    done
 }
 
 # --- Выбор пользователей для выдачи параметров ---
@@ -2970,7 +3304,7 @@ generate_vless_links() {
         return 1
     fi
 
-    if ! prompt_servername; then
+    if ! select_vless_inbounds multi; then
         return 1
     fi
 
@@ -2983,23 +3317,17 @@ generate_vless_links() {
     local links_file="${BACKUP_DIR}/vless-links-${timestamp}.txt"
     local total_links=0
 
-    # Получение всех VLESS-inbounds с их клиентами
-    local inbounds_json=$(jq -c '.inbounds[] | select(.protocol == "vless")' "$CONFIG_PATH" 2>/dev/null)
-
-    if [[ -z "$inbounds_json" ]]; then
-        echo -e "${YELLOW}VLESS-inbounds не найдены в конфиге${NC}"
-        return 0
-    fi
-
     echo
     echo -e "${YELLOW}Генерация ссылок...${NC}"
     echo
 
-    while IFS= read -r inbound; do
+    local inbound
+    for inbound in "${SELECTED_INBOUNDS[@]}"; do
         local tag=$(echo "$inbound" | jq -r '.tag // "unnamed"')
         local port=$(echo "$inbound" | jq -r '.port')
         local network=$(echo "$inbound" | jq -r '.streamSettings.network // "tcp"')
         local security=$(echo "$inbound" | jq -r '.streamSettings.security // "none"')
+        local sni=$(get_inbound_sni "$inbound")
 
         local private_key=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.privateKey // empty')
         local public_key=""
@@ -3007,14 +3335,21 @@ generate_vless_links() {
             public_key=$("$XRAY_BIN" x25519 -i "$private_key" 2>/dev/null | sed -n '2s/.*:\s*//p')
         fi
         local short_id=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.shortIds[0] // empty')
-        local server_name="$SERVER_NAME"
-        local sni="$SERVER_NAME"
         local fp=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.fingerprint // "chrome"')
 
+        # Параметры XHTTP (path, mode=stream-up, extra с XMUX)
+        local xpath_enc="" extra_enc=""
+        if [[ "$network" == "xhttp" ]]; then
+            local xpath
+            xpath=$(echo "$inbound" | jq -r '.streamSettings.xhttpSettings.path // empty')
+            xpath_enc=$(urlencode "$xpath")
+            extra_enc=$(urlencode "$XHTTP_EXTRA_JSON")
+        fi
+
         if [[ "$security" == "reality" && -n "$public_key" ]]; then
-            echo -e "${CYAN}═══ Inbound: ${tag} (Reality) ═══${NC}" | tee -a "$links_file"
+            echo -e "${CYAN}═══ Inbound: ${tag} (Reality, SNI: ${sni}) ═══${NC}" | tee -a "$links_file"
         elif [[ "$security" == "tls" ]]; then
-            echo -e "${CYAN}═══ Inbound: ${tag} (TLS) ═══${NC}" | tee -a "$links_file"
+            echo -e "${CYAN}═══ Inbound: ${tag} (TLS, SNI: ${sni}) ═══${NC}" | tee -a "$links_file"
         else
             echo -e "${CYAN}═══ Inbound: ${tag} ═══${NC}" | tee -a "$links_file"
         fi
@@ -3032,7 +3367,10 @@ generate_vless_links() {
             local vless_link=""
 
             if [[ "$security" == "reality" ]]; then
-                vless_link="vless://${uuid}@${server_address}:${port}?type=${network}&security=reality&pbk=${public_key}&fp=${fp}&sni=${server_name}&sid=${short_id}"
+                vless_link="vless://${uuid}@${server_address}:${port}?type=${network}&security=reality&pbk=${public_key}&fp=${fp}&sni=${sni}&sid=${short_id}"
+                if [[ "$network" == "xhttp" ]]; then
+                    vless_link="${vless_link}&path=${xpath_enc}&mode=stream-up&extra=${extra_enc}"
+                fi
                 if [[ -n "$flow" ]]; then
                     vless_link="${vless_link}&flow=${flow}"
                 fi
@@ -3061,7 +3399,7 @@ generate_vless_links() {
 
         echo -e "${YELLOW}Сгенерировано ссылок для ${tag}: ${link_count}${NC}"
         echo
-    done <<< "$inbounds_json"
+    done
 
     echo -e "${GREEN}═══════════════════════════════════${NC}"
     echo -e "${GREEN}✓ Итого сгенерировано ссылок: ${total_links}${NC}"
@@ -3084,7 +3422,7 @@ generate_mihomo_proxies() {
         return 1
     fi
 
-    if ! prompt_servername; then
+    if ! select_vless_inbounds multi; then
         return 1
     fi
 
@@ -3093,24 +3431,18 @@ generate_mihomo_proxies() {
         return 1
     fi
 
-    # Получение всех VLESS-inbounds
-    local inbounds_json=$(jq -c '.inbounds[] | select(.protocol == "vless")' "$CONFIG_PATH" 2>/dev/null)
-
-    if [[ -z "$inbounds_json" ]]; then
-        echo -e "${YELLOW}VLESS-inbounds не найдены в конфиге${NC}"
-        return 0
-    fi
-
     local total_proxies=0
 
     echo
     echo -e "${YELLOW}proxies:${NC}"
 
-    while IFS= read -r inbound; do
+    local inbound
+    for inbound in "${SELECTED_INBOUNDS[@]}"; do
         local tag=$(echo "$inbound" | jq -r '.tag // "unnamed"')
         local port=$(echo "$inbound" | jq -r '.port')
         local network=$(echo "$inbound" | jq -r '.streamSettings.network // "tcp"')
         local security=$(echo "$inbound" | jq -r '.streamSettings.security // "none"')
+        local sni=$(get_inbound_sni "$inbound")
 
         local private_key=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.privateKey // empty')
         local public_key=""
@@ -3118,9 +3450,12 @@ generate_mihomo_proxies() {
             public_key=$("$XRAY_BIN" x25519 -i "$private_key" 2>/dev/null | sed -n '2s/.*:\s*//p')
         fi
         local short_id=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.shortIds[0] // empty')
-        local server_name="$SERVER_NAME"
-        local sni="$SERVER_NAME"
-        local fp=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.fingerprint // "chrome"')
+        local fp=$(echo "$inbound" | jq -r '.streamSettings.realitySettings.fingerprint // "firefox"')
+
+        local xpath=""
+        if [[ "$network" == "xhttp" ]]; then
+            xpath=$(echo "$inbound" | jq -r '.streamSettings.xhttpSettings.path // empty')
+        fi
 
         local clients=$(echo "$inbound" | jq -c '.settings.clients[]?' 2>/dev/null)
         local proxy_count=0
@@ -3136,28 +3471,68 @@ generate_mihomo_proxies() {
             local proxy_name="${email} | ${server_address}:${port}"
 
             echo -e "  - ${YELLOW}name: \"${proxy_name}\"${NC}"
+            echo -e "    ${CYAN}client-fingerprint: ${fp}${NC}"
             echo -e "    ${CYAN}type: vless${NC}"
-            echo -e "    ${CYAN}server: ${server_address}${NC}"
-            echo -e "    ${CYAN}port: ${port}${NC}"
-            echo -e "    ${CYAN}uuid: ${uuid}${NC}"
             echo -e "    ${CYAN}network: ${network}${NC}"
+            echo -e "    ${CYAN}port: ${port}${NC}"
+            echo -e "    ${CYAN}flow: ${flow}${NC}"
+            echo -e "    ${CYAN}udp: true${NC}"
+            echo -e "    ${CYAN}tfo: false${NC}"
+            echo -e "    ${CYAN}mptcp: false${NC}"
+            if [[ "$security" == "reality" || "$security" == "tls" ]]; then
+                echo -e "    ${CYAN}tls: true${NC}"
+            fi
+            echo -e "    ${CYAN}skip-cert-verify: false${NC}"
+            echo -e "    ${CYAN}server: ${server_address}${NC}"
+            if [[ "$security" == "reality" || "$security" == "tls" ]]; then
+                echo -e "    ${CYAN}servername: ${sni}${NC}"
+            fi
+            echo -e "    ${CYAN}uuid: ${uuid}${NC}"
 
             if [[ "$security" == "reality" && -n "$public_key" ]]; then
-                echo -e "    ${CYAN}tls: true${NC}"
-                echo -e "    ${CYAN}servername: ${server_name}${NC}"
                 echo -e "    ${CYAN}reality-opts:${NC}"
                 echo -e "      ${CYAN}public-key: ${public_key}${NC}"
                 echo -e "      ${CYAN}short-id: ${short_id}${NC}"
-            elif [[ "$security" == "tls" ]]; then
-                echo -e "    ${CYAN}tls: true${NC}"
-                echo -e "    ${CYAN}servername: ${sni}${NC}"
             fi
 
-            echo -e "    ${CYAN}client-fingerprint: ${fp}${NC}"
-            echo -e "    ${CYAN}udp: true${NC}"
+            if [[ "$network" == "xhttp" ]]; then
+                echo -e "    ${CYAN}xhttp-opts:${NC}"
+                echo -e "      ${CYAN}path: ${xpath}${NC}"
+                echo -e "      ${CYAN}mode: stream-up${NC}"
+                echo -e "      ${CYAN}reuse-settings:${NC}"
+                echo -e "        ${CYAN}max-connections: \"1-3\"${NC}"
+                echo -e "        ${CYAN}h-max-request-times: \"600-900\"${NC}"
+                echo -e "        ${CYAN}h-max-reusable-secs: \"600-1200\"${NC}"
+                if [[ "$security" == "reality" && -n "$public_key" ]]; then
+                    echo -e "      ${CYAN}download-settings:${NC}"
+                    echo -e "        ${CYAN}server: ${server_address}${NC}"
+                    echo -e "        ${CYAN}port: ${port}${NC}"
+                    echo -e "        ${CYAN}tls: true${NC}"
+                    echo -e "        ${CYAN}servername: ${sni}${NC}"
+                    echo -e "        ${CYAN}reality-opts:${NC}"
+                    echo -e "          ${CYAN}public-key: ${public_key}${NC}"
+                    echo -e "          ${CYAN}short-id: ${short_id}${NC}"
+                    echo -e "        ${CYAN}client-fingerprint: ${fp}${NC}"
+                    echo -e "        ${CYAN}path: ${xpath}${NC}"
+                    echo -e "        ${CYAN}reuse-settings:${NC}"
+                    echo -e "          ${CYAN}max-concurrency: \"${XHTTP_DL_MAX_CONCURRENCY}\"${NC}"
+                    echo -e "          ${CYAN}h-max-request-times: \"600-900\"${NC}"
+                    echo -e "          ${CYAN}h-max-reusable-secs: \"600-1200\"${NC}"
+                fi
+            fi
 
-            if [[ -n "$flow" ]]; then
-                echo -e "    ${CYAN}flow: ${flow}${NC}"
+            # smux-блок: только tcp-инбаунды с "smux" в теге (vision+mux несовместимы)
+            local tag_lower
+            tag_lower=$(echo "$tag" | tr '[:upper:]' '[:lower:]')
+            if [[ "$network" == "tcp" && "$tag_lower" == *smux* ]]; then
+                echo -e "    ${CYAN}smux:${NC}"
+                echo -e "      ${CYAN}enabled: true${NC}"
+                echo -e "      ${CYAN}protocol: smux${NC}"
+                echo -e "      ${CYAN}max-connections: 3${NC}"
+                echo -e "      ${CYAN}min-streams: 4${NC}"
+                echo -e "      ${CYAN}padding: true${NC}"
+                echo -e "      ${CYAN}statistic: false${NC}"
+                echo -e "      ${CYAN}only-tcp: true${NC}"
             fi
 
             echo
@@ -3167,7 +3542,7 @@ generate_mihomo_proxies() {
         done <<< "$clients"
 
         echo -e "${YELLOW}Сгенерировано proxy для ${tag}: ${proxy_count}${NC}"
-    done <<< "$inbounds_json"
+    done
 
     echo -e "${GREEN}═══════════════════════════════════${NC}"
     echo -e "${GREEN}✓ Итого сгенерировано proxy: ${total_proxies}${NC}"
@@ -3385,6 +3760,7 @@ show_menu() {
     echo -e "-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-"
     echo -e "${BRIGHT_RED}20. ${CYAN}Быстрый перезапуск Xray${NC}"
     echo -e "${BRIGHT_RED}21. ${CYAN}Посмотреть public-key REALITY${NC}"
+    echo -e "${BRIGHT_RED}22. ${CYAN}Создать inbound${NC}"
     echo -e "${BRIGHT_RED}0. ${CYAN}Выход${NC}"
     echo
 }
@@ -3407,7 +3783,7 @@ main() {
     while true; do
         show_menu
 
-        read -p "Выберите пункт меню [0-21]: " choice
+        read -p "Выберите пункт меню [0-22]: " choice
 
         case $choice in
             1) install_xray ;;
@@ -3426,6 +3802,7 @@ main() {
             14) generate_vless_links ;;
             15) generate_mihomo_proxies ;;
             21) show_reality_public_key ;;
+            22) create_inbound ;;
             16) log_rotation_menu ;;
             17) view_access_log ;;
             18) search_access_log ;;
