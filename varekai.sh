@@ -2281,7 +2281,23 @@ batch_add_users() {
             end
         )
     ' "$CONFIG_PATH" > "$tmp_config" 2>/dev/null; then
-        mv "$tmp_config" "$CONFIG_PATH"
+        # Тест конфига перед применением
+        if [[ -x "$XRAY_BIN" ]]; then
+            local test_output
+            if ! test_output=$("$XRAY_BIN" run -test -config "$tmp_config" 2>&1); then
+                echo -e "${RED}✗ Новый конфиг не прошёл проверку xray! Изменения НЕ применены.${NC}"
+                echo -e "${YELLOW}Причина:${NC}"
+                echo "$test_output" | tail -n 15
+                rm -f "$tmp_config"
+                return 1
+            fi
+        fi
+        if ! mv "$tmp_config" "$CONFIG_PATH"; then
+            echo -e "${RED}✗ Не удалось записать $CONFIG_PATH. Изменения НЕ применены.${NC}"
+            rm -f "$tmp_config"
+            return 1
+        fi
+        chmod 644 "$CONFIG_PATH"
         local count=${#users[@]}
         local word="пользователей"
 
@@ -2312,7 +2328,13 @@ batch_add_users() {
         echo -e "${CYAN}Изменения записаны в ${USERS_LIST}${NC}"
     fi
 
-    echo -e "${YELLOW}Не забудьте перезапустить Xray: ${GREEN}systemctl restart xray${NC}"
+    systemctl restart xray
+    sleep 1
+    if systemctl is-active --quiet xray; then
+        echo -e "${GREEN}✓ Xray перезапущен${NC}"
+    else
+        echo -e "${RED}✗ Xray не запустился — проверьте: systemctl status xray${NC}"
+    fi
 }
 
 # --- Пакетное удаление пользователей ---
@@ -2428,11 +2450,14 @@ batch_remove_users() {
 
     local found_count=0
     local not_found_values=()
+    local failed_values=()
+    local deleted_values=()
     local current_date=$(date '+%Y-%m-%d %H:%M:%S')
     local users_list_success=true
 
     for value in "${search_values[@]}"; do
         local found_in_any=false
+        local deleted_this_value=false
         local is_uuid=false
 
         if [[ "$value" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
@@ -2453,27 +2478,36 @@ batch_remove_users() {
 
             if [[ -n "$client_info" ]]; then
                 found_in_any=true
-                while IFS= read -r info; do
-                    local c_email=$(echo "$info" | cut -d$'\t' -f1)
-                    local c_uuid=$(echo "$info" | cut -d$'\t' -f2)
 
-                    # Удаление из конфига
-                    if [[ "$is_uuid" == "true" ]]; then
-                        jq --arg tag "$tag" --arg uuid "$value" '
-                            .inbounds |= map(if .tag == $tag then .settings.clients |= map(select(.id != $uuid)) else . end)
-                        ' "$tmp_config" > "${tmp_config}.tmp" && mv "${tmp_config}.tmp" "$tmp_config"
-                    else
-                        jq --arg tag "$tag" --arg email "$value" '
-                            .inbounds |= map(if .tag == $tag then .settings.clients |= map(select(.email != $email)) else . end)
-                        ' "$tmp_config" > "${tmp_config}.tmp" && mv "${tmp_config}.tmp" "$tmp_config"
-                    fi
+                # Удаление из конфига с обязательной проверкой результата jq
+                local jq_ok=false
+                if [[ "$is_uuid" == "true" ]]; then
+                    jq --arg tag "$tag" --arg uuid "$value" '
+                        .inbounds |= map(if .tag == $tag then .settings.clients |= map(select(.id != $uuid)) else . end)
+                    ' "$tmp_config" > "${tmp_config}.tmp" 2>/dev/null && jq_ok=true
+                else
+                    jq --arg tag "$tag" --arg email "$value" '
+                        .inbounds |= map(if .tag == $tag then .settings.clients |= map(select(.email != $email)) else . end)
+                    ' "$tmp_config" > "${tmp_config}.tmp" 2>/dev/null && jq_ok=true
+                fi
 
-                    # Запись в users.list
-                    if ! echo "DEL:${tag}:${c_email}:${c_uuid}:${current_date}" >> "$USERS_LIST"; then
-                        users_list_success=false
-                    fi
-                    ((found_count++))
-                done <<< "$client_info"
+                if [[ "$jq_ok" == "true" ]] && mv "${tmp_config}.tmp" "$tmp_config"; then
+                    while IFS= read -r info; do
+                        local c_email=$(echo "$info" | cut -d$'\t' -f1)
+                        local c_uuid=$(echo "$info" | cut -d$'\t' -f2)
+
+                        # Запись в users.list
+                        if ! echo "DEL:${tag}:${c_email}:${c_uuid}:${current_date}" >> "$USERS_LIST"; then
+                            users_list_success=false
+                        fi
+                        ((found_count++))
+                    done <<< "$client_info"
+                    deleted_this_value=true
+                else
+                    echo -e "${RED}✗ Ошибка при удалении $value из $tag (jq/mv) — значение НЕ удалено${NC}"
+                    failed_values+=("$value")
+                    rm -f "${tmp_config}.tmp"
+                fi
             else
                 echo -e "${RED}⚠ $value не найден в $tag${NC}"
             fi
@@ -2482,12 +2516,71 @@ batch_remove_users() {
         if [[ "$found_in_any" == "false" ]]; then
             not_found_values+=("$value")
         fi
+        if [[ "$deleted_this_value" == "true" ]]; then
+            deleted_values+=("$value")
+        fi
     done
 
     if [[ $found_count -gt 0 ]]; then
-        mv "$tmp_config" "$CONFIG_PATH"
-        echo -e "${GREEN}✓ Удалено $found_count записей(и)${NC}"
-        log_message "Удалено $found_count записей(и)"
+        # Валидация итогового конфига перед применением
+        if ! jq empty "$tmp_config" 2>/dev/null; then
+            echo -e "${RED}✗ Итоговый конфиг невалиден (jq). Изменения НЕ применены.${NC}"
+            rm -f "$tmp_config" "${tmp_config}.tmp"
+            return 1
+        fi
+        if [[ -x "$XRAY_BIN" ]]; then
+            local test_output
+            if ! test_output=$("$XRAY_BIN" run -test -config "$tmp_config" 2>&1); then
+                echo -e "${RED}✗ Итоговый конфиг не прошёл проверку xray! Изменения НЕ применены.${NC}"
+                echo -e "${YELLOW}Причина:${NC}"
+                echo "$test_output" | tail -n 15
+                rm -f "$tmp_config" "${tmp_config}.tmp"
+                return 1
+            fi
+        fi
+
+        if ! mv "$tmp_config" "$CONFIG_PATH"; then
+            echo -e "${RED}✗ Не удалось записать $CONFIG_PATH. Изменения НЕ применены.${NC}"
+            rm -f "${tmp_config}.tmp"
+            return 1
+        fi
+        chmod 644 "$CONFIG_PATH"
+
+        # Верификация: перечитываем боевой конфиг и проверяем отсутствие удалённых значений
+        local tags_json
+        tags_json=$(printf '%s\n' "${selected_tags[@]}" | jq -R . | jq -cs .)
+        local verify_failed=()
+        for value in "${deleted_values[@]}"; do
+            local still=""
+            if [[ "$value" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+                still=$(jq -r --argjson tags "$tags_json" --arg v "$value" '
+                    [.inbounds[] | select(.tag as $t | ($tags | index($t)) != null) | .settings.clients[]? | select(.id == $v)] | length
+                ' "$CONFIG_PATH" 2>/dev/null)
+            else
+                still=$(jq -r --argjson tags "$tags_json" --arg v "$value" '
+                    [.inbounds[] | select(.tag as $t | ($tags | index($t)) != null) | .settings.clients[]? | select(.email == $v)] | length
+                ' "$CONFIG_PATH" 2>/dev/null)
+            fi
+            if [[ "$still" != "0" ]]; then
+                verify_failed+=("$value")
+            fi
+        done
+
+        if [[ ${#verify_failed[@]} -eq 0 ]]; then
+            echo -e "${GREEN}✓ Удалено $found_count записей(и), удаление проверено в конфиге${NC}"
+            log_message "Удалено $found_count записей(и), верификация пройдена"
+        else
+            echo -e "${RED}✗ ВНИМАНИЕ: после записи в конфиге остались: ${verify_failed[*]}${NC}"
+            log_message "ОШИБКА верификации удаления: ${verify_failed[*]}"
+        fi
+
+        systemctl restart xray
+        sleep 1
+        if systemctl is-active --quiet xray; then
+            echo -e "${GREEN}✓ Xray перезапущен${NC}"
+        else
+            echo -e "${RED}✗ Xray не запустился — проверьте: systemctl status xray${NC}"
+        fi
     else
         rm -f "$tmp_config"
     fi
@@ -2496,6 +2589,9 @@ batch_remove_users() {
     if [[ ${#not_found_values[@]} -gt 0 ]]; then
         echo -e "${YELLOW}⚠ Не найдено ни в одном из выбранных inbound'ов: ${not_found_values[*]}${NC}"
     fi
+    if [[ ${#failed_values[@]} -gt 0 ]]; then
+        echo -e "${RED}⚠ Не удалось удалить из-за ошибок jq/mv: ${failed_values[*]}${NC}"
+    fi
 
     if [[ $found_count -gt 0 ]]; then
         if [[ "$users_list_success" == "false" ]]; then
@@ -2503,7 +2599,6 @@ batch_remove_users() {
         else
             echo -e "${CYAN}Изменения записаны в ${USERS_LIST}${NC}"
         fi
-        echo -e "${YELLOW}Не забудьте перезапустить Xray: ${GREEN}systemctl restart xray${NC}"
     fi
 }
 
@@ -3013,13 +3108,20 @@ server_stats() {
 }
 
 # --- Автоопределение внешнего IP сервера ---
+SERVER_IP_CACHE=""
 get_server_ip() {
-    local ip=""
-    ip=$(curl -4sf --max-time 5 https://api.ipify.org 2>/dev/null) || \
-    ip=$(curl -4sf --max-time 5 https://ifconfig.me 2>/dev/null) || \
-    ip=$(curl -4sf --max-time 5 https://ipv4.icanhazip.com 2>/dev/null) || \
-    ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    echo "$ip"
+    # Кэш на время работы скрипта: внешние сервисы опрашиваются один раз.
+    # ВНИМАНИЕ: вызывать без $(...) — результат в глобальной SERVER_IP_CACHE,
+    # echo оставлен для обратной совместимости.
+    if [[ -z "$SERVER_IP_CACHE" ]]; then
+        local ip=""
+        ip=$(curl -4sf --max-time 5 https://api.ipify.org 2>/dev/null) || \
+        ip=$(curl -4sf --max-time 5 https://ifconfig.me 2>/dev/null) || \
+        ip=$(curl -4sf --max-time 5 https://ipv4.icanhazip.com 2>/dev/null) || \
+        ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+        SERVER_IP_CACHE="$ip"
+    fi
+    echo "$SERVER_IP_CACHE"
 }
 
 # --- URL-кодирование (для параметров share-ссылок) ---
@@ -3226,9 +3328,9 @@ show_reality_public_key() {
     done
 }
 
-# --- Выбор пользователей для выдачи параметров ---
-# Заполняет глобальную переменную SELECTED_EMAILS (пусто = все пользователи).
-# Возвращает 1, если выбор отменён или введены несуществующие email'ы.
+# --- Выбор одного пользователя для выдачи параметров ---
+# Заполняет глобальную переменную SELECTED_EMAILS (ровно один email).
+# Возвращает 1 при отмене или отсутствии пользователей.
 prompt_user_selection() {
     SELECTED_EMAILS=""
 
@@ -3240,45 +3342,44 @@ prompt_user_selection() {
         return 1
     fi
 
-    echo -e "${CYAN}Доступные пользователи:${NC}"
-    local i=1
+    local emails=()
+    local email
     while IFS= read -r email; do
-        echo -e "${CYAN}  $i. $email${NC}"
-        ((i++))
+        emails+=("$email")
     done <<< "$all_emails"
+
+    echo -e "${CYAN}Доступные пользователи:${NC}"
+    local i
+    for i in "${!emails[@]}"; do
+        echo -e "${CYAN}  $((i+1)). ${emails[$i]}${NC}"
+    done
+    echo -e "${CYAN}  0. Отмена${NC}"
     echo
 
-    read -p "Введите email'ы через запятую или 'all' для всех [all]: " selection
-    selection=${selection:-all}
+    local selection
+    while true; do
+        read -p "Выберите пользователя (номер или email) [1-${#emails[@]}] или 0 для отмены: " selection
 
-    if [[ "${selection,,}" == "all" ]]; then
-        return 0
-    fi
-
-    # Нормализация: разделение по запятой, обрезка пробелов, удаление пустых
-    local normalized
-    normalized=$(echo "$selection" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$')
-
-    if [[ -z "$normalized" ]]; then
-        echo -e "${RED}Список email'ов пуст${NC}"
-        return 1
-    fi
-
-    # Валидация введённых email'ов
-    local invalid=()
-    while IFS= read -r email; do
-        if ! grep -qxF "$email" <<< "$all_emails"; then
-            invalid+=("$email")
+        if [[ "$selection" == "0" ]]; then
+            echo -e "${YELLOW}Операция отменена${NC}"
+            return 1
         fi
-    done <<< "$normalized"
 
-    if [[ ${#invalid[@]} -gt 0 ]]; then
-        echo -e "${RED}Следующие email'ы не найдены: ${invalid[*]}${NC}"
-        return 1
-    fi
+        if [[ "$selection" =~ ^[0-9]+$ && "$selection" -ge 1 && "$selection" -le "${#emails[@]}" ]]; then
+            SELECTED_EMAILS="${emails[$((selection-1))]}"
+            return 0
+        fi
 
-    SELECTED_EMAILS="$normalized"
-    return 0
+        # Поиск по полному email
+        for email in "${emails[@]}"; do
+            if [[ "$email" == "$selection" ]]; then
+                SELECTED_EMAILS="$email"
+                return 0
+            fi
+        done
+
+        echo -e "${RED}Неверный ввод, повторите попытку${NC}"
+    done
 }
 
 # --- Проверка, попадает ли клиент в выборку ---
@@ -3298,7 +3399,8 @@ generate_vless_links() {
     fi
 
     local server_address
-    server_address=$(get_server_ip)
+    get_server_ip
+    server_address="$SERVER_IP_CACHE"
     if [[ -z "$server_address" ]]; then
         echo -e "${RED}Не удалось определить IP сервера${NC}"
         return 1
@@ -3354,14 +3456,13 @@ generate_vless_links() {
             echo -e "${CYAN}═══ Inbound: ${tag} ═══${NC}" | tee -a "$links_file"
         fi
 
-        local clients=$(echo "$inbound" | jq -c '.settings.clients[]?' 2>/dev/null)
+        # Все клиенты одним jq-вызовом (TSV: id, email, flow)
+        local clients
+        clients=$(echo "$inbound" | jq -r '.settings.clients[]? | [.id, (.email // "unnamed"), (.flow // "")] | @tsv' 2>/dev/null)
         local link_count=0
 
-        while IFS= read -r client; do
-            local uuid=$(echo "$client" | jq -r '.id')
-            local email=$(echo "$client" | jq -r '.email // "unnamed"')
-            local flow=$(echo "$client" | jq -r '.flow // ""')
-
+        local uuid email flow
+        while IFS=$'\t' read -r uuid email flow; do
             user_selected "$email" || continue
 
             local vless_link=""
@@ -3416,7 +3517,8 @@ generate_mihomo_proxies() {
     fi
 
     local server_address
-    server_address=$(get_server_ip)
+    get_server_ip
+    server_address="$SERVER_IP_CACHE"
     if [[ -z "$server_address" ]]; then
         echo -e "${RED}Не удалось определить IP сервера${NC}"
         return 1
@@ -3457,84 +3559,100 @@ generate_mihomo_proxies() {
             xpath=$(echo "$inbound" | jq -r '.streamSettings.xhttpSettings.path // empty')
         fi
 
-        local clients=$(echo "$inbound" | jq -c '.settings.clients[]?' 2>/dev/null)
+        # Все клиенты одним jq-вызовом (TSV: id, email, flow)
+        local clients
+        clients=$(echo "$inbound" | jq -r '.settings.clients[]? | [.id, (.email // "unnamed"), (.flow // "")] | @tsv' 2>/dev/null)
         local proxy_count=0
 
-        while IFS= read -r client; do
-            local uuid=$(echo "$client" | jq -r '.id')
-            local email=$(echo "$client" | jq -r '.email // "unnamed"')
-            local flow=$(echo "$client" | jq -r '.flow // ""')
+        # smux-блок: только tcp-инбаунды с "smux" в теге (vision+mux несовместимы)
+        local tag_lower
+        tag_lower=$(echo "$tag" | tr '[:upper:]' '[:lower:]')
+        local with_smux=false
+        [[ "$network" == "tcp" && "$tag_lower" == *smux* ]] && with_smux=true
 
+        local uuid email flow
+        while IFS=$'\t' read -r uuid email flow; do
             user_selected "$email" || continue
 
             # Уникальное имя прокси
             local proxy_name="${email} | ${server_address}:${port}"
 
-            echo -e "  - ${YELLOW}name: \"${proxy_name}\"${NC}"
-            echo -e "    ${CYAN}client-fingerprint: ${fp}${NC}"
-            echo -e "    ${CYAN}type: vless${NC}"
-            echo -e "    ${CYAN}network: ${network}${NC}"
-            echo -e "    ${CYAN}port: ${port}${NC}"
-            echo -e "    ${CYAN}flow: ${flow}${NC}"
-            echo -e "    ${CYAN}udp: true${NC}"
-            echo -e "    ${CYAN}tfo: false${NC}"
-            echo -e "    ${CYAN}mptcp: false${NC}"
+            # Блок собирается в массив и печатается одним printf
+            local block=(
+                "  - ${YELLOW}name: \"${proxy_name}\"${NC}"
+                "    ${CYAN}client-fingerprint: ${fp}${NC}"
+                "    ${CYAN}type: vless${NC}"
+                "    ${CYAN}network: ${network}${NC}"
+                "    ${CYAN}port: ${port}${NC}"
+                "    ${CYAN}flow: ${flow}${NC}"
+                "    ${CYAN}udp: true${NC}"
+                "    ${CYAN}tfo: false${NC}"
+                "    ${CYAN}mptcp: false${NC}"
+            )
             if [[ "$security" == "reality" || "$security" == "tls" ]]; then
-                echo -e "    ${CYAN}tls: true${NC}"
+                block+=("    ${CYAN}tls: true${NC}")
             fi
-            echo -e "    ${CYAN}skip-cert-verify: false${NC}"
-            echo -e "    ${CYAN}server: ${server_address}${NC}"
+            block+=(
+                "    ${CYAN}skip-cert-verify: false${NC}"
+                "    ${CYAN}server: ${server_address}${NC}"
+            )
             if [[ "$security" == "reality" || "$security" == "tls" ]]; then
-                echo -e "    ${CYAN}servername: ${sni}${NC}"
+                block+=("    ${CYAN}servername: ${sni}${NC}")
             fi
-            echo -e "    ${CYAN}uuid: ${uuid}${NC}"
+            block+=("    ${CYAN}uuid: ${uuid}${NC}")
 
             if [[ "$security" == "reality" && -n "$public_key" ]]; then
-                echo -e "    ${CYAN}reality-opts:${NC}"
-                echo -e "      ${CYAN}public-key: ${public_key}${NC}"
-                echo -e "      ${CYAN}short-id: ${short_id}${NC}"
+                block+=(
+                    "    ${CYAN}reality-opts:${NC}"
+                    "      ${CYAN}public-key: ${public_key}${NC}"
+                    "      ${CYAN}short-id: ${short_id}${NC}"
+                )
             fi
 
             if [[ "$network" == "xhttp" ]]; then
-                echo -e "    ${CYAN}xhttp-opts:${NC}"
-                echo -e "      ${CYAN}path: ${xpath}${NC}"
-                echo -e "      ${CYAN}mode: stream-up${NC}"
-                echo -e "      ${CYAN}reuse-settings:${NC}"
-                echo -e "        ${CYAN}max-connections: \"1-3\"${NC}"
-                echo -e "        ${CYAN}h-max-request-times: \"600-900\"${NC}"
-                echo -e "        ${CYAN}h-max-reusable-secs: \"600-1200\"${NC}"
+                block+=(
+                    "    ${CYAN}xhttp-opts:${NC}"
+                    "      ${CYAN}path: ${xpath}${NC}"
+                    "      ${CYAN}mode: stream-up${NC}"
+                    "      ${CYAN}reuse-settings:${NC}"
+                    "        ${CYAN}max-connections: \"1-3\"${NC}"
+                    "        ${CYAN}h-max-request-times: \"600-900\"${NC}"
+                    "        ${CYAN}h-max-reusable-secs: \"600-1200\"${NC}"
+                )
                 if [[ "$security" == "reality" && -n "$public_key" ]]; then
-                    echo -e "      ${CYAN}download-settings:${NC}"
-                    echo -e "        ${CYAN}server: ${server_address}${NC}"
-                    echo -e "        ${CYAN}port: ${port}${NC}"
-                    echo -e "        ${CYAN}tls: true${NC}"
-                    echo -e "        ${CYAN}servername: ${sni}${NC}"
-                    echo -e "        ${CYAN}reality-opts:${NC}"
-                    echo -e "          ${CYAN}public-key: ${public_key}${NC}"
-                    echo -e "          ${CYAN}short-id: ${short_id}${NC}"
-                    echo -e "        ${CYAN}client-fingerprint: ${fp}${NC}"
-                    echo -e "        ${CYAN}path: ${xpath}${NC}"
-                    echo -e "        ${CYAN}reuse-settings:${NC}"
-                    echo -e "          ${CYAN}max-concurrency: \"${XHTTP_DL_MAX_CONCURRENCY}\"${NC}"
-                    echo -e "          ${CYAN}h-max-request-times: \"600-900\"${NC}"
-                    echo -e "          ${CYAN}h-max-reusable-secs: \"600-1200\"${NC}"
+                    block+=(
+                        "      ${CYAN}download-settings:${NC}"
+                        "        ${CYAN}server: ${server_address}${NC}"
+                        "        ${CYAN}port: ${port}${NC}"
+                        "        ${CYAN}tls: true${NC}"
+                        "        ${CYAN}servername: ${sni}${NC}"
+                        "        ${CYAN}reality-opts:${NC}"
+                        "          ${CYAN}public-key: ${public_key}${NC}"
+                        "          ${CYAN}short-id: ${short_id}${NC}"
+                        "        ${CYAN}client-fingerprint: ${fp}${NC}"
+                        "        ${CYAN}path: ${xpath}${NC}"
+                        "        ${CYAN}reuse-settings:${NC}"
+                        "          ${CYAN}max-concurrency: \"${XHTTP_DL_MAX_CONCURRENCY}\"${NC}"
+                        "          ${CYAN}h-max-request-times: \"600-900\"${NC}"
+                        "          ${CYAN}h-max-reusable-secs: \"600-1200\"${NC}"
+                    )
                 fi
             fi
 
-            # smux-блок: только tcp-инбаунды с "smux" в теге (vision+mux несовместимы)
-            local tag_lower
-            tag_lower=$(echo "$tag" | tr '[:upper:]' '[:lower:]')
-            if [[ "$network" == "tcp" && "$tag_lower" == *smux* ]]; then
-                echo -e "    ${CYAN}smux:${NC}"
-                echo -e "      ${CYAN}enabled: true${NC}"
-                echo -e "      ${CYAN}protocol: smux${NC}"
-                echo -e "      ${CYAN}max-connections: 3${NC}"
-                echo -e "      ${CYAN}min-streams: 4${NC}"
-                echo -e "      ${CYAN}padding: true${NC}"
-                echo -e "      ${CYAN}statistic: false${NC}"
-                echo -e "      ${CYAN}only-tcp: true${NC}"
+            if [[ "$with_smux" == "true" ]]; then
+                block+=(
+                    "    ${CYAN}smux:${NC}"
+                    "      ${CYAN}enabled: true${NC}"
+                    "      ${CYAN}protocol: smux${NC}"
+                    "      ${CYAN}max-connections: 3${NC}"
+                    "      ${CYAN}min-streams: 4${NC}"
+                    "      ${CYAN}padding: true${NC}"
+                    "      ${CYAN}statistic: false${NC}"
+                    "      ${CYAN}only-tcp: true${NC}"
+                )
             fi
 
+            printf '%b\n' "${block[@]}"
             echo
 
             ((proxy_count++))
