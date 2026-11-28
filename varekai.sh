@@ -2250,7 +2250,7 @@ batch_add_users() {
         flow_value="xtls-rprx-vision"
     fi
 
-    local tmp_config=$(mktemp)
+    local tmp_config=$(mktemp --suffix=.json)
     local clients_array="[]"
     local current_date=$(date '+%Y-%m-%d %H:%M:%S')
     local users_list_success=true
@@ -2445,7 +2445,7 @@ batch_remove_users() {
         fi
     fi
 
-    local tmp_config=$(mktemp)
+    local tmp_config=$(mktemp --suffix=.json)
     cp "$CONFIG_PATH" "$tmp_config"
 
     local found_count=0
